@@ -390,7 +390,8 @@ async function openBook(id, forceReload = false) {
       m.favorite
     );
 
-    renderNovel(book);
+    const rendered = await renderNovel(book);
+    if (!rendered) return;
     renderLibrary();
 
     requestAnimationFrame(() => {
@@ -416,76 +417,96 @@ async function openBook(id, forceReload = false) {
 
 
 // ==============================
-// 小說內容解析
+// 小說內容解析（分批渲染，避免阻塞主執行緒）
 // ==============================
 
-function renderNovel(book) {
-  const content = $("novelContent");
+let novelRenderToken = 0;
 
+async function renderNovel(book) {
+  const token = ++novelRenderToken;
+  const content = $("novelContent");
   content.replaceChildren();
 
   let readingIndex = 0;
-
-  const lines = book.content.split("\n");
-  const chapters = [];
+  let lineStart = 0;
   let chunk = [];
-
-  const fragment = document.createDocumentFragment();
+  let batch = document.createDocumentFragment();
+  let batchCount = 0;
+  const chapters = [];
 
   const pattern =
     /^\s*(第[〇零一二三四五六七八九十百千\d]+[章节節回卷幕部篇].*|序章|楔子|前言|後記|后记|番外篇?.*|終章|终章)\s*$/;
 
+  const appendBatch = async () => {
+    if (!batchCount) return;
+    content.append(batch);
+    batch = document.createDocumentFragment();
+    batchCount = 0;
+    await new Promise(resolve => requestAnimationFrame(resolve));
+  };
+
+  const queueNode = node => {
+    batch.append(node);
+    batchCount++;
+  };
+
   const flush = () => {
     const text = chunk.join("\n").trim();
-
     if (text) {
       const p = document.createElement("p");
-
       p.textContent = text;
       p.dataset.readingIndex = String(readingIndex++);
-
-      fragment.append(p);
+      queueNode(p);
     }
-
     chunk = [];
   };
 
-  for (const line of lines) {
+  const source = book.content;
+  while (lineStart <= source.length) {
+    if (token !== novelRenderToken) return false;
+
+    const lineEnd = source.indexOf("\n", lineStart);
+    const nextStart = lineEnd === -1 ? source.length + 1 : lineEnd + 1;
+    const line = source.slice(lineStart, lineEnd === -1 ? source.length : lineEnd);
     const trimmed = line.trim();
 
     if (trimmed && pattern.test(trimmed)) {
       flush();
 
       const h = document.createElement("h2");
-
       h.className = "chapter-heading";
-      h.id = `chapter-${chapters.length}`;
+      h.id = "chapter-" + chapters.length;
       h.dataset.readingIndex = String(readingIndex++);
       h.textContent = trimmed;
+      queueNode(h);
 
-      fragment.append(h);
-
-      chapters.push({
-        id: h.id,
-        title: trimmed
-      });
-
+      chapters.push({ id: h.id, title: trimmed });
     } else if (!trimmed) {
       flush();
-
     } else {
       chunk.push(line);
     }
+
+    lineStart = nextStart;
+
+    if (batchCount >= 180) {
+      await appendBatch();
+    }
+    if (lineEnd === -1) break;
   }
 
   flush();
+  if (batchCount) {
+    content.append(batch);
+    batch = document.createDocumentFragment();
+    batchCount = 0;
+  }
 
-  content.append(fragment);
+  if (token !== novelRenderToken) return false;
 
   const nav = $("chapterNav");
   const navList = $("chapterList");
   const body = content.parentElement;
-
   navList.replaceChildren();
 
   if (chapters.length > 5) {
@@ -493,41 +514,33 @@ function renderNovel(book) {
     body.classList.remove("no-chapters");
 
     const navFragment = document.createDocumentFragment();
-
     chapters.forEach(ch => {
       const a = document.createElement("button");
-
       a.className = "chapter-link";
       a.textContent = ch.title;
-
       a.addEventListener("click", () => {
         document.getElementById(ch.id)?.scrollIntoView({
           behavior: "smooth",
           block: "start"
         });
       });
-
       navFragment.append(a);
     });
-
     navList.append(navFragment);
-
   } else {
     nav.classList.add("is-hidden");
     body.classList.add("no-chapters");
   }
 
-  content.style.fontSize = `${fontSize}px`;
+  content.style.fontSize = fontSize + "px";
   content.style.lineHeight = lineHeight;
 
   const progress = bookMeta(book.id).progress || 0;
-
-  $("progressText").textContent =
-    `閱讀進度 ${Math.round(progress * 100)}%`;
-
-  $("progressBar").style.width = `${progress * 100}%`;
+  $("progressText").textContent = "閱讀進度 " + Math.round(progress * 100) + "%";
+  $("progressBar").style.width = (progress * 100) + "%";
 
   renderBookmarks();
+  return true;
 }
 
 
@@ -580,19 +593,23 @@ function getReadingTop(element, scroller) {
 
 // 取得目前畫面正在閱讀的段落
 function currentReadingAnchor() {
-  const elements = readingElements();
-
+  const elements = $("novelContent").querySelectorAll("[data-reading-index]");
   if (!elements.length) return null;
 
   const scroller = getReaderScroller();
-
+  let low = 0;
+  let high = elements.length - 1;
   let current = elements[0];
 
-  for (const el of elements) {
+  // Binary search: avoid scanning every paragraph on each scroll event.
+  while (low <= high) {
+    const mid = (low + high) >> 1;
+    const el = elements[mid];
     if (getReadingTop(el, scroller) <= 150) {
       current = el;
+      low = mid + 1;
     } else {
-      break;
+      high = mid - 1;
     }
   }
 
@@ -606,9 +623,8 @@ function currentReadingAnchor() {
 function restoreReadingAnchor(anchor) {
   if (!anchor) return false;
 
-  const el = readingElements().find(
-    item =>
-      Number(item.dataset.readingIndex) === Number(anchor.index)
+  const el = $("novelContent").querySelector(
+    '[data-reading-index="' + Number(anchor.index) + '"]'
   );
 
   if (!el) return false;
